@@ -532,10 +532,11 @@ type consumer struct {
 	restoreTerm       uint64
 
 	// Clustered.
-	ca        *consumerAssignment
-	node      RaftNode
-	term      uint64 // Raft term, used to determine if we are still the leader for the current term (if applicable, 0 otherwise).
-	werr      error  // If a write error was encountered while applying entries, and if so what error.
+	ca           *consumerAssignment
+	node         RaftNode
+	term         uint64 // Raft term, used to determine if we are still the leader for the current term (if applicable, 0 otherwise).
+	appliedIndex atomic.Uint64
+	werr         error // If a write error was encountered while applying entries, and if so what error.
 	infoSub   *subscription
 	lqsent    time.Time
 	prm       map[string]struct{}

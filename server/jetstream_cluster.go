@@ -9226,6 +9226,7 @@ func (o *consumer) isMigrating() bool {
 }
 
 func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error {
+	appliedAny := false
 	for _, e := range ce.Entries {
 		// Ignore if lower-level catchup is started.
 		// We don't need to optimize during this, all entries are handled as normal.
@@ -9234,7 +9235,8 @@ func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error
 		}
 
 		if e.Type == EntrySnapshot {
-			// Always apply, an older snapshot is ignored by the store.
+			// Always apply a newer committed snapshot (even if sequences moved backwards after a reset),
+			// while ignoring older snapshots.
 			state, err := decodeConsumerState(e.Data)
 			if err != nil {
 				if mset, node := o.streamAndNode(); mset != nil && node != nil {
@@ -9245,7 +9247,12 @@ func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error
 				return err
 			}
 
-			if err = o.store.Update(state); err != nil && err != ErrStoreOldUpdate {
+			if err = o.store.Update(state); err == ErrStoreOldUpdate {
+				if lastApplied := o.appliedIndex.Load(); lastApplied > 0 && ce.Index > lastApplied {
+					err = o.store.ForceUpdate(state)
+				}
+			}
+			if err != nil && err != ErrStoreOldUpdate {
 				o.mu.RLock()
 				s, acc, mset, name := o.srv, o.acc, o.mset, o.name
 				o.mu.RUnlock()
@@ -9261,6 +9268,9 @@ func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error
 				// Now when streams catch up they properly call checkInterestState() and periodically run this as well.
 				// If our states drift this could have allocated lots of pre-acks.
 				o.checkStateForInterestStream(&ss)
+			}
+			if err == nil {
+				appliedAny = true
 			}
 
 		} else if e.Type == EntryRemovePeer {
@@ -9283,10 +9293,21 @@ func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error
 					o.stopWithFlags(true, false, false, false)
 				}
 			}
+			appliedAny = true
 		} else if e.Type == EntryAddPeer {
 			// Ignore for now.
+			appliedAny = true
 		} else if err := js.applyConsumerMsgOp(o, e.Data); err != nil {
 			return err
+		} else {
+			appliedAny = true
+		}
+	}
+	if appliedAny {
+		for prev := o.appliedIndex.Load(); ce.Index > prev; prev = o.appliedIndex.Load() {
+			if o.appliedIndex.CompareAndSwap(prev, ce.Index) {
+				break
+			}
 		}
 	}
 	return nil
