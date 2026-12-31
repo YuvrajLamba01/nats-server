@@ -13626,3 +13626,72 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+func TestJetStreamClusterStreamUpdateWhileCreateInflight(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	const numClients = 5
+	const numStreams = 3
+	errCh := make(chan error, numClients*numStreams*2)
+
+	var wg sync.WaitGroup
+	for clientIdx := range numClients {
+		nc, _ := jsClientConnect(t, c.servers[clientIdx%len(c.servers)])
+		defer nc.Close()
+
+		wg.Add(1)
+		go func(ci int, nc *nats.Conn) {
+			defer wg.Done()
+			for si := range numStreams {
+				name := fmt.Sprintf("S%d", si)
+				cfg := &StreamConfig{
+					Name:     name,
+					Subjects: []string{fmt.Sprintf("s.%d", si)},
+					Storage:  FileStorage,
+					Replicas: 3,
+				}
+				req, err := json.Marshal(cfg)
+				if err != nil {
+					errCh <- err
+					continue
+				}
+				// Mirror CreateOrUpdateStream: send STREAM.UPDATE first, then STREAM.CREATE if not found.
+				msg, err := nc.Request(fmt.Sprintf(JSApiStreamUpdateT, name), req, 3*time.Second)
+				if err != nil {
+					errCh <- fmt.Errorf("client %d: STREAM.UPDATE.%s: %w", ci, name, err)
+					continue
+				}
+				var uResp JSApiStreamUpdateResponse
+				if err := json.Unmarshal(msg.Data, &uResp); err != nil {
+					errCh <- fmt.Errorf("client %d: STREAM.UPDATE.%s unmarshal: %w", ci, name, err)
+					continue
+				}
+				if uResp.Error == nil || uResp.Error.ErrCode != NewJSStreamNotFoundError().ErrCode {
+					continue
+				}
+				msg, err = nc.Request(fmt.Sprintf(JSApiStreamCreateT, name), req, 3*time.Second)
+				if err != nil {
+					errCh <- fmt.Errorf("client %d: STREAM.CREATE.%s: %w", ci, name, err)
+					continue
+				}
+				var cResp JSApiStreamCreateResponse
+				if err := json.Unmarshal(msg.Data, &cResp); err != nil {
+					errCh <- fmt.Errorf("client %d: STREAM.CREATE.%s unmarshal: %w", ci, name, err)
+					continue
+				}
+				if cResp.Error != nil {
+					errCh <- fmt.Errorf("client %d: STREAM.CREATE.%s api error: %v", ci, name, cResp.Error)
+				}
+			}
+		}(clientIdx, nc)
+	}
+	wg.Wait()
+	close(errCh)
+
+	var errs []error
+	for err := range errCh {
+		errs = append(errs, err)
+	}
+	require_NoError(t, errors.Join(errs...))
+}

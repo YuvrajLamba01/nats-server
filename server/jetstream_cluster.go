@@ -6447,8 +6447,7 @@ func (js *jetStream) processStreamLeaderChange(mset *stream, isLeader bool, term
 	mset.clMu.Unlock()
 
 	js.mu.RLock()
-	s, account, err := js.srv, sa.Client.serviceAccount(), sa.err
-	client, subject, reply := sa.Client, sa.Subject, sa.Reply
+	s, account := js.srv, sa.Client.serviceAccount()
 	hasResponded := sa.markResponded()
 	// A migration status is only valid for the leader and term that wrote it.
 	clearMigration := sa.Group.migration != nil
@@ -6476,9 +6475,38 @@ func (js *jetStream) processStreamLeaderChange(mset *stream, isLeader bool, term
 	// Tell stream to switch leader status.
 	mset.setLeader(isLeader, term)
 
-	if !isLeader || hasResponded {
+	var pending []*pendingStreamReply
+	if node := mset.raftNode(); isLeader || (node != nil && !node.Leaderless()) {
+		pending = mset.takePendingAssign()
+	}
+
+	if !isLeader {
 		return
 	}
+
+	for _, p := range pending {
+		if p.isUpdate {
+			js.sendStreamAssignmentUpdateResponse(mset, p.sa)
+		} else {
+			js.sendStreamAssignmentCreateResponse(mset, p.sa)
+		}
+	}
+
+	if hasResponded {
+		return
+	}
+
+	js.sendStreamAssignmentCreateResponse(mset, sa)
+}
+
+func (js *jetStream) sendStreamAssignmentCreateResponse(mset *stream, sa *streamAssignment) {
+	if sa == nil {
+		return
+	}
+	js.mu.RLock()
+	s, account, err := js.srv, sa.Client.serviceAccount(), sa.err
+	client, subject, reply := sa.Client, sa.Subject, sa.Reply
+	js.mu.RUnlock()
 
 	acc, _ := s.LookupAccount(account)
 	if acc == nil {
@@ -6508,6 +6536,42 @@ func (js *jetStream) processStreamLeaderChange(mset *stream, isLeader bool, term
 			mset.sendCreateAdvisory()
 		}
 	}
+}
+
+func (js *jetStream) sendStreamAssignmentUpdateResponse(mset *stream, sa *streamAssignment) {
+	if sa == nil {
+		return
+	}
+	js.mu.RLock()
+	s, account, cfg := js.srv, sa.Client.serviceAccount(), sa.Config
+	client, subject, reply := sa.Client, sa.Subject, sa.Reply
+	isCancelMove := sa.Group != nil && sa.Group.Desired != nil && sa.Group.Desired.CancelMove
+	js.mu.RUnlock()
+
+	acc, _ := s.LookupAccount(account)
+	if acc == nil {
+		return
+	}
+
+	// Report the config as requested, the stream can still be running at its origin.
+	// Reading cfg without js.mu is safe, an assignment's config is never changed in place.
+	msetCfg := mset.config().atDesiredTarget(cfg)
+	si := &StreamInfo{
+		Created:   mset.createdTime(),
+		State:     mset.state(),
+		Config:    *setDynamicStreamMetadata(&msetCfg),
+		Cluster:   js.clusterInfo(mset.raftGroup()),
+		Mirror:    mset.mirrorInfo(),
+		Sources:   mset.sourcesInfo(),
+		TimeStamp: time.Now().UTC(),
+	}
+	if isCancelMove {
+		var resp = JSApiStreamCancelMoveResponse{ApiResponse: ApiResponse{Type: JSApiStreamCancelMoveResponseType}, StreamInfo: si}
+		s.sendAPIResponse(client, acc, subject, reply, _EMPTY_, s.jsonResponse(&resp))
+		return
+	}
+	var resp = JSApiStreamUpdateResponse{ApiResponse: ApiResponse{Type: JSApiStreamUpdateResponseType}, StreamInfo: si}
+	s.sendAPIResponse(client, acc, subject, reply, _EMPTY_, s.jsonResponse(&resp))
 }
 
 // Fixed value ok for now.
@@ -7081,6 +7145,10 @@ func (js *jetStream) processClusterUpdateStream(acc *Account, osa, sa *streamAss
 			rg.node = nil
 			js.mu.Unlock()
 		}
+		// Keep an unanswered initial create assignment so the eventual leader still replies to it.
+		if !recovering {
+			mset.preservePendingCreate()
+		}
 		// Set the new stream assignment.
 		mset.setStreamAssignment(sa)
 
@@ -7144,6 +7212,14 @@ func (js *jetStream) processClusterUpdateStream(acc *Account, osa, sa *streamAss
 		isLeader = true
 	}
 
+	// If no leader has been elected yet, defer the reply so the eventual leader responds.
+	if !hasResponded && !isLeader && !recovering {
+		if mset.queuePendingUpdate(sa) {
+			return
+		}
+		isLeader = mset.IsLeader()
+	}
+
 	// Check if we should bail.
 	if !isLeader || hasResponded || recovering {
 		return
@@ -7189,7 +7265,7 @@ func (js *jetStream) processClusterCreateStream(acc *Account, sa *streamAssignme
 	js.mu.RUnlock()
 
 	// Process the raft group and make sure it's running if needed.
-	_, err := js.createRaftGroup(acc.GetName(), rg, raftRecovering, storage, pprofLabels{
+	createdNode, err := js.createRaftGroup(acc.GetName(), rg, raftRecovering, storage, pprofLabels{
 		"type":    "stream",
 		"account": acc.Name,
 		"stream":  sa.Config.Name,
@@ -7292,6 +7368,9 @@ func (js *jetStream) processClusterCreateStream(acc *Account, sa *streamAssignme
 		} else if err == NewJSStreamNotFoundError() {
 			// Add in the stream here.
 			mset, err = acc.addStreamWithAssignment(newCfg, nil, sa, false, true)
+			if err == nil && mset != nil && createdNode != nil && !raftRecovering && !sa.recovering && restore == nil && rg.Desired == nil {
+				mset.markCreatePending()
+			}
 		}
 		if mset != nil {
 			mset.setCreatedTime(created)

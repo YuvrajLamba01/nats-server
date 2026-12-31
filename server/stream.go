@@ -647,8 +647,10 @@ type stream struct {
 
 	// TODO(dlc) - Hide everything below behind two pointers.
 	// Clustered mode.
-	sa        *streamAssignment       // What the meta controller uses to assign streams to peers.
-	node      RaftNode                // Our RAFT node for the stream's group.
+	sa            *streamAssignment     // What the meta controller uses to assign streams to peers.
+	createPending bool                  // True after a fresh clustered create until a leader is observed.
+	pendingAssign []*pendingStreamReply // Create/update replies waiting for a stream leader.
+	node          RaftNode              // Our RAFT node for the stream's group.
 	catchup   atomic.Bool             // Used to signal we are in catchup mode.
 	catchups  map[string]*catchupPeer // Peers being caught up out of band, see catchupPeer.
 	syncSub   *subscription           // Internal subscription for sync messages (on "$JSC.SYNC").
@@ -1311,6 +1313,55 @@ func (ssi *StreamSource) composeCName() string {
 	}
 
 	return strings.Join([]string{iName, c}, " ")
+}
+
+type pendingStreamReply struct {
+	sa       *streamAssignment
+	isUpdate bool
+}
+
+func (mset *stream) markCreatePending() {
+	mset.mu.Lock()
+	mset.createPending = true
+	mset.mu.Unlock()
+}
+
+// preservePendingCreate moves an unanswered initial create assignment into pendingAssign
+// before an update replaces mset.sa, so the eventual leader still replies to it.
+func (mset *stream) preservePendingCreate() {
+	mset.mu.Lock()
+	if mset.createPending {
+		mset.createPending = false
+		if osa := mset.sa; osa != nil && !osa.markResponded() {
+			mset.pendingAssign = append(mset.pendingAssign, &pendingStreamReply{sa: osa})
+		}
+	}
+	mset.mu.Unlock()
+}
+
+// queuePendingUpdate defers an update reply while this peer has not finished becoming
+// leader and either the stream raft group has no known leader yet or this peer is the
+// newly elected leader whose leader-change handler has not run yet.
+func (mset *stream) queuePendingUpdate(sa *streamAssignment) bool {
+	mset.mu.Lock()
+	defer mset.mu.Unlock()
+	if mset.leader.Load() || mset.node == nil {
+		return false
+	}
+	if !mset.node.Leaderless() && mset.node.GroupLeader() != mset.node.ID() {
+		return false
+	}
+	mset.pendingAssign = append(mset.pendingAssign, &pendingStreamReply{sa: sa, isUpdate: true})
+	return true
+}
+
+func (mset *stream) takePendingAssign() []*pendingStreamReply {
+	mset.mu.Lock()
+	pending := mset.pendingAssign
+	mset.pendingAssign = nil
+	mset.createPending = false
+	mset.mu.Unlock()
+	return pending
 }
 
 func (mset *stream) streamAssignment() *streamAssignment {
