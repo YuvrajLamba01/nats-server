@@ -13626,3 +13626,95 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+func TestJetStreamClusterPullConsumerStepdownNotifiesPending(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "S",
+		Subjects: []string{"s.>"},
+		Replicas: 3,
+	})
+	require_NoError(t, err)
+
+	ci, err := js.AddConsumer("S", &nats.ConsumerConfig{
+		Durable:   "D",
+		AckPolicy: nats.AckExplicitPolicy,
+		AckWait:   10 * time.Second,
+		Replicas:  3,
+	})
+	require_NoError(t, err)
+	require_Equal(t, ci.Name, "D")
+
+	cl := c.consumerLeader(globalAccountName, "S", "D")
+	require_NotNil(t, cl)
+	mset, err := cl.globalAccount().lookupStream("S")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("D")
+	require_NotNil(t, o)
+
+	subWD, err := nc.SubscribeSync("reply.wd")
+	require_NoError(t, err)
+	defer subWD.Unsubscribe()
+	subNext, err := nc.SubscribeSync("reply.next")
+	require_NoError(t, err)
+	defer subNext.Unsubscribe()
+	subPhead, err := nc.SubscribeSync("reply.phead")
+	require_NoError(t, err)
+	defer subPhead.Unsubscribe()
+	subLate, err := nc.SubscribeSync("reply.late")
+	require_NoError(t, err)
+	defer subLate.Unsubscribe()
+	require_NoError(t, nc.Flush())
+
+	// Seed the three drop states that setLeader(false) previously discarded silently:
+	// 1. A replicated delivery sitting in waitingDeliveries/pendingDeliveries.
+	// 2. A queued pull request sitting in nextMsgReqs.
+	// 3. An unforwarded addPendingRequest proposal sitting in phead.
+	o.mu.Lock()
+	o.addReplicatedQueuedMsg(newJSPubMsg("reply.wd", "s.a", _EMPTY_, nil, []byte("x"), nil, 1))
+	o.nextMsgReqs.push(newNextMsgReq("reply.next", []byte(`{"batch":1}`), nil))
+	b := make([]byte, len("reply.phead")+1)
+	b[0] = byte(addPendingRequest)
+	copy(b[1:], "reply.phead")
+	p := &proposal{data: b}
+	if o.phead == nil {
+		o.phead, o.ptail = p, p
+	} else {
+		o.ptail.next = p
+		o.ptail = p
+	}
+	term := o.term
+	o.mu.Unlock()
+
+	require_NoError(t, o.setLeader(false, term))
+
+	for name, sub := range map[string]*nats.Subscription{
+		"waitingDeliveries": subWD,
+		"nextMsgReqs":       subNext,
+		"phead":             subPhead,
+	} {
+		msg, err := sub.NextMsg(2 * time.Second)
+		require_NoError(t, err)
+		require_Equal(t, msg.Header.Get("Status"), "409")
+		if msg.Header.Get("Description") != "Leadership Change" {
+			t.Fatalf("%s: expected Leadership Change, got %q", name, msg.Header.Get("Description"))
+		}
+	}
+
+	// 4. A request processed after o.leader flipped to false must reply 409 rather than
+	// enqueue into the follower's waiting queue.
+	o.processNextMsgRequest("reply.late", []byte(`{"batch":1}`), nil)
+	msg, err := subLate.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, msg.Header.Get("Status"), "409")
+	require_Equal(t, msg.Header.Get("Description"), "Leadership Change")
+	o.mu.RLock()
+	waitingLen := o.waiting.len()
+	o.mu.RUnlock()
+	require_Equal(t, waitingLen, 0)
+}

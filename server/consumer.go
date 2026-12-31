@@ -1754,6 +1754,29 @@ func (o *consumer) setLeader(isLeader bool, term uint64) error {
 	o.rdqi.Empty()
 	o.pending = nil
 	o.rsm = nil
+	// Collect pull requests dropped during stepdown before clearing waiting,
+	// pending deliveries, and unforwarded proposals so clients receive a 409
+	// instead of stalling until the heartbeat timeout.
+	var dropReplies []string
+	var dropSeen map[string]struct{}
+	recordDrop := func(reply string) {
+		if reply == _EMPTY_ {
+			return
+		}
+		if dropSeen == nil {
+			dropSeen = make(map[string]struct{})
+		}
+		if _, ok := dropSeen[reply]; !ok {
+			dropSeen[reply] = struct{}{}
+			dropReplies = append(dropReplies, reply)
+		}
+	}
+	notifyDrop := wasLeader && !isLeader && !closed && o.isPullMode() && o.mset != nil && o.outq != nil
+	if notifyDrop {
+		for reply := range o.waitingDeliveries {
+			recordDrop(reply)
+		}
+	}
 	o.resetPendingDeliveries()
 	// Reset num pending, these are only authoritative on the leader.
 	o.npc, o.npf = 0, 0
@@ -1774,7 +1797,14 @@ func (o *consumer) setLeader(isLeader bool, term uint64) error {
 	// Reset waiting if we are in pull mode.
 	if o.isPullMode() {
 		o.waiting = newWaitQueue(o.cfg.MaxWaiting)
-		o.nextMsgReqs.drain()
+		reqs := o.nextMsgReqs.pop()
+		for _, req := range reqs {
+			if notifyDrop {
+				recordDrop(req.reply)
+			}
+			req.returnToPool()
+		}
+		o.nextMsgReqs.recycle(&reqs)
 	} else if o.srv.gateway.enabled {
 		stopAndClearTimer(&o.gwdtmr)
 	}
@@ -1794,6 +1824,20 @@ func (o *consumer) setLeader(isLeader bool, term uint64) error {
 		select {
 		case pch <- struct{}{}:
 		default:
+		}
+	}
+	// Alert pull requests whose addPendingRequest proposal was never forwarded to raft.
+	if notifyDrop {
+		for p := o.phead; p != nil; p = p.next {
+			if len(p.data) > 1 && entryOp(p.data[0]) == addPendingRequest {
+				recordDrop(string(p.data[1:]))
+			}
+		}
+		if len(dropReplies) > 0 {
+			hdr := []byte("NATS/1.0 409 Leadership Change\r\n\r\n")
+			for _, reply := range dropReplies {
+				o.outq.send(newJSPubMsg(reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
+			}
 		}
 	}
 	// Clear proposals, none are valid anymore.
@@ -4735,6 +4779,11 @@ func (o *consumer) processNextMsgReq(_ *subscription, c *client, _ *Account, _, 
 		o.outq.send(newJSPubMsg(reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
 		return
 	}
+	if !o.leader.Load() {
+		hdr := []byte("NATS/1.0 409 Leadership Change\r\n\r\n")
+		o.outq.send(newJSPubMsg(reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
+		return
+	}
 
 	hdr, msg := c.msgParts(rmsg)
 	if errorOnRequiredApiLevel(hdr) {
@@ -4819,6 +4868,10 @@ func (o *consumer) processNextMsgRequest(reply string, msg, rci []byte) {
 
 	if o.isPushMode() || o.waiting == nil {
 		sendErr(409, "Consumer is push based")
+		return
+	}
+	if !o.leader.Load() {
+		sendErr(409, "Leadership Change")
 		return
 	}
 
