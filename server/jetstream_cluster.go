@@ -14136,9 +14136,6 @@ var (
 
 // Process a stream snapshot.
 func (mset *stream) processSnapshot(snap *StreamReplicatedState, index uint64) (e error) {
-	// Adopt the leader's sourcing state, we can't always derive it locally.
-	mset.store.ApplySourcesState(snap.Sources)
-
 	// Update any deletes, etc.
 	if err := mset.processSnapshotDeletes(snap); err != nil {
 		return err
@@ -14149,6 +14146,7 @@ func (mset *stream) processSnapshot(snap *StreamReplicatedState, index uint64) (
 	var state StreamState
 	mset.store.FastState(&state)
 	sreq := mset.calculateSyncRequest(&state, snap, index)
+	applySources := state.LastSeq <= snap.LastSeq
 
 	if mset.sa == nil || mset.node == nil {
 		mset.mu.Unlock()
@@ -14166,13 +14164,15 @@ func (mset *stream) processSnapshot(snap *StreamReplicatedState, index uint64) (
 		}
 	}()
 
-	// Adopt the leader's sourcing state, we can't always derive it locally.
-	// Do it at the very end, so we catch up messages first (if any) and apply the snapshot state after.
-	defer mset.store.ApplySourcesState(snap.Sources)
-
 	// Bug that would cause this to be empty on stream update.
 	if subject == _EMPTY_ {
 		return errCatchupCorruptSnapshot
+	}
+
+	// Adopt the leader's sourcing state only when our store is not ahead of
+	// the snapshot, and defer it so catchup runs first.
+	if applySources {
+		defer mset.store.ApplySourcesState(snap.Sources)
 	}
 
 	// No catchup is needed, flush any snapshot deletes before returning.

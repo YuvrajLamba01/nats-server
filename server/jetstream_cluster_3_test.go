@@ -15629,6 +15629,66 @@ func TestJetStreamClusterSourcesStateSnapshot(t *testing.T) {
 	}
 }
 
+func TestJetStreamClusterProcessSnapshotDoesNotRewindSourcesState(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "ORIGIN", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	_, err = js.AddStream(&nats.StreamConfig{
+		Name:     "SOURCE",
+		Sources:  []*nats.StreamSource{{Name: "ORIGIN"}},
+		Replicas: 3,
+	})
+	require_NoError(t, err)
+
+	const total = 10
+	for range total {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	const iname = "ORIGIN > >"
+	for _, s := range c.servers {
+		c.waitOnStreamCurrent(s, globalAccountName, "SOURCE")
+		checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+			mset, err := s.globalAccount().lookupStream("SOURCE")
+			if err != nil {
+				return err
+			}
+			if got := mset.store.SourcesState()[iname].Seq; got != total {
+				return fmt.Errorf("expected source seq %d, got %d", total, got)
+			}
+			return nil
+		})
+	}
+
+	sl := c.randomNonStreamLeader(globalAccountName, "SOURCE")
+	mset, err := sl.globalAccount().lookupStream("SOURCE")
+	require_NoError(t, err)
+
+	// A stale snapshot (LastSeq < local LastSeq) must not rewind tracked source state.
+	staleSnap := &StreamReplicatedState{
+		FirstSeq: 1,
+		LastSeq:  3,
+		Sources:  map[string]StreamSourceState{iname: {Seq: 3}},
+	}
+	require_NoError(t, mset.processSnapshot(staleSnap, 1))
+	require_Equal(t, mset.store.SourcesState()[iname].Seq, total)
+
+	// An equal-LastSeq snapshot remains authoritative.
+	eqSnap := &StreamReplicatedState{
+		FirstSeq: 1,
+		LastSeq:  total,
+		Sources:  map[string]StreamSourceState{iname: {Seq: total + 2}},
+	}
+	require_NoError(t, mset.processSnapshot(eqSnap, 2))
+	require_Equal(t, mset.store.SourcesState()[iname].Seq, total+2)
+}
+
 // A stream that gets remapped into a new Raft group has its old node removed out from
 // underneath the running monitor. A monitor parked in catchup only surfaces the resulting
 // error afterwards, and must not reset the stream: the meta layer has already moved us to
